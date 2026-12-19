@@ -1,47 +1,45 @@
-"""Export Playwright storage state for GitHub Actions (JOBAUTO_STORAGE_STATE secret).
+"""Log in to Naukri locally and save the session for GitHub Actions.
 
-Run after a successful local login:
+  python scripts/export_storage_state.py --email you@example.com --password ... [--otp 123456] [--upload-secret]
 
-  python -m jab --email you@example.com --password ... ^
-    --storage-state .auth/storage_state.json --save-storage-state .auth/storage_state.json
-
-Or use this helper (opens a visible browser, logs in, writes .auth/storage_state.json):
-
-  python scripts/export_storage_state.py --email you@example.com --password ...
+Writes a compact .auth/storage_state.json (Naukri cookies only). With
+--upload-secret it is stored as the JOBAUTO_STORAGE_STATE Actions secret via
+the GitHub CLI (`gh`), for the repository given by --repo.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = REPO_ROOT / ".auth" / "storage_state.json"
+DEFAULT_REPO = "jazzdhaobe/Applier-"
+SECRET_NAME = "JOBAUTO_STORAGE_STATE"
 
 
-def compact_storage_state(path: Path) -> tuple[int, int]:
+def compact_storage_state(path: Path) -> int:
     data = json.loads(path.read_text(encoding="utf-8"))
-    cookies = [
-        cookie
-        for cookie in data.get("cookies", [])
-        if cookie.get("domain", "").lstrip(".").endswith("naukri.com")
-    ]
-    compacted = {"cookies": cookies, "origins": []}
-    path.write_text(json.dumps(compacted, separators=(",", ":")), encoding="utf-8")
-    return len(cookies), len(compacted["origins"])
+    cookies = [c for c in data.get("cookies", []) if c.get("domain", "").lstrip(".").endswith("naukri.com")]
+    path.write_text(json.dumps({"cookies": cookies, "origins": []}, separators=(",", ":")), encoding="utf-8")
+    return len(cookies)
+
+
+def upload_secret(path: Path, repo: str) -> None:
+    with path.open("rb") as handle:
+        subprocess.run(["gh", "secret", "set", SECRET_NAME, "--repo", repo], stdin=handle, check=True)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Export Naukri session for CI")
+    parser = argparse.ArgumentParser(description="Export the Naukri session for CI")
     parser.add_argument("--email", required=True)
     parser.add_argument("--password", required=True)
-    parser.add_argument("--otp", help="OTP if Naukri prompts during export")
-    parser.add_argument(
-        "--output",
-        default=str(DEFAULT_OUTPUT),
-        help="Path to write storage_state.json (default: .auth/storage_state.json)",
-    )
+    parser.add_argument("--otp", help="OTP if Naukri asks for one")
+    parser.add_argument("--output", default=str(DEFAULT_OUTPUT))
+    parser.add_argument("--upload-secret", action="store_true", help=f"store the session as the {SECRET_NAME} secret")
+    parser.add_argument("--repo", default=DEFAULT_REPO)
     args = parser.parse_args()
 
     sys.path.insert(0, str(REPO_ROOT))
@@ -49,13 +47,10 @@ def main() -> int:
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-
     bot = NaukriBot(
         args.email,
         args.password,
-        args.email,
-        number=1,
-        headless=False,
+        1,
         otp=args.otp,
         storage_state_path=str(output) if output.exists() else None,
         save_storage_state_path=str(output),
@@ -63,21 +58,19 @@ def main() -> int:
     bot.init_browser()
     try:
         if not bot.login():
-            print("[ERROR] Login failed; could not export storage state.", file=sys.stderr)
+            print("[ERROR] Login failed; session not exported.", file=sys.stderr)
             return 1
         bot.save_storage_state()
     finally:
         bot.close()
 
-    cookies, origins = compact_storage_state(output)
-    size = output.stat().st_size
-    print(f"[OK] Wrote {output} ({size} bytes, cookies={cookies}, origins={origins})")
-    print()
-    print("Add to GitHub: Repository → Settings → Secrets → Actions → New secret")
-    print("  Name:  JOBAUTO_STORAGE_STATE")
-    print("  Value: entire contents of the file above (raw JSON, one line is fine)")
-    print()
-    print("Re-export and update the secret if CI starts asking for OTP again.")
+    cookies = compact_storage_state(output)
+    print(f"[OK] Wrote {output} ({output.stat().st_size} bytes, {cookies} Naukri cookies)")
+    if args.upload_secret:
+        upload_secret(output, args.repo)
+        print(f"[OK] Updated {SECRET_NAME} on {args.repo}")
+    else:
+        print(f"Run again with --upload-secret (or `gh secret set {SECRET_NAME} --repo {args.repo} < {output}`).")
     return 0
 
 

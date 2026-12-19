@@ -29,7 +29,7 @@ $logFile = "$logDir\jobautobot_$timestamp.log"
 
 "Running JobAutoBot..." | Out-File $logFile -Append
 
-& $python -m jab --email jayeshdhobe7@gmail.com --apply --filters *>&1 |
+& $python -m jab --email jayeshdhobe7@gmail.com --apply *>&1 |
     Tee-Object -FilePath $logFile -Append
 
 $exitCode = $LASTEXITCODE

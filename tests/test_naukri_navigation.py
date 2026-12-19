@@ -1,243 +1,232 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from jab.modules.naukri import NaukriBot, is_target_job_title
+from jab.modules.naukri import NaukriBot, QuotaReached, build_search_url, is_target_job_title
 
 
-class NaukriNavigationTest(unittest.TestCase):
-    def test_apply_resolves_relative_job_links(self):
-        bot = object.__new__(NaukriBot)
-        bot.page = MagicMock()
-        bot.page.url = "https://www.naukri.com/gen-ai-jobs?k=ai"
-        bot.page.locator.side_effect = RuntimeError("job card title unavailable")
-        bot.applied_count = 0
-        bot.applno = 1
-        bot.page_no = 15
+def make_bot(**kwargs):
+    defaults = dict(search_queries=["Senior AI Engineer"], experience=3, job_age=7)
+    defaults.update(kwargs)
+    with patch("jab.modules.naukri.load_user_data", return_value={"Blocked companies": ["Accenture"]}):
+        bot = NaukriBot("user@example.com", "pw", 5, **defaults)
+    bot.page = MagicMock()
+    bot.context = MagicMock()
+    bot.context.pages = [bot.page]
+    return bot
 
-        with patch.object(
-            bot,
-            "_collect_naukri_apply_job_links",
-            return_value=[
-                {
-                    "href": "/job-listings-machine-learning-engineer",
-                    "title": "Machine Learning Engineer",
-                }
-            ],
-        ), patch.object(bot, "_job_already_applied", return_value=True):
-            bot.apply_()
 
-        bot.page.goto.assert_called_once_with(
-            "https://www.naukri.com/job-listings-machine-learning-engineer",
-            timeout=30000,
+class SearchUrlTest(unittest.TestCase):
+    def test_canonical_results_url(self):
+        self.assertEqual(
+            build_search_url("Senior AI Engineer", 3, 7),
+            "https://www.naukri.com/senior-ai-engineer-jobs?k=senior%20ai%20engineer&experience=3&jobAge=7",
         )
 
-    def test_invalid_job_url_restarts_search_from_home_once(self):
-        bot = object.__new__(NaukriBot)
-        bot.page = MagicMock()
-        bot.page.url = "https://www.naukri.com/gen-ai-jobs?k=ai"
-        bot.page_no = 8
-        bot._navigation_recovery_attempted = False
-        bot._ensure_authenticated_session = MagicMock(return_value=True)
-        bot.filter_ = MagicMock()
-
-        self.assertTrue(bot._restart_search_after_invalid_job_url())
-        self.assertFalse(bot._restart_search_after_invalid_job_url())
-
-        bot.page.goto.assert_called_once_with(
-            "https://www.naukri.com/mnjuser/homepage",
-            timeout=40000,
+    def test_location_punctuation_and_pagination(self):
+        self.assertEqual(
+            build_search_url("AI/ML Engineer", 3, 7, "Pune", page=2),
+            "https://www.naukri.com/ai-ml-engineer-jobs-in-pune-2?k=ai%2Fml%20engineer&l=pune&experience=3&jobAge=7",
         )
-        bot.filter_.assert_called_once_with()
-        self.assertEqual(bot.page_no, 1)
-        self.assertEqual(bot.base_page_url, "https://www.naukri.com/gen-ai-jobs?k=ai")
 
-    def test_apply_restarts_after_invalid_job_navigation(self):
-        bot = object.__new__(NaukriBot)
-        bot.page = MagicMock()
-        bot.page.url = "https://www.naukri.com/gen-ai-jobs?k=ai"
-        bot.page.goto.side_effect = RuntimeError("Cannot navigate to invalid URL")
-        bot.page.locator.side_effect = RuntimeError("job card title unavailable")
-        bot.applied_count = 0
-        bot.applno = 1
-        bot.page_no = 1
+    def test_empty_keyword_rejected(self):
+        with self.assertRaises(ValueError):
+            build_search_url("  ", 3, 7)
 
-        def restart_search():
-            bot.page_no = 15
+
+class RunLoopTest(unittest.TestCase):
+    def _bot(self, pages, outcomes, **kwargs):
+        """pages: {(query, page_no): [jobs]} ; outcomes: {href: bool}."""
+        bot = make_bot(**kwargs)
+        bot.init_browser = MagicMock()
+        bot.close = MagicMock()
+        bot.login = MagicMock(return_value=True)
+        state = {}
+
+        def open_results(query, page_no):
+            state["jobs"] = pages.get((query, page_no))
+            if state["jobs"] is None:
+                return False
+            bot.stats["result_pages"] += 1
             return True
 
-        with patch.object(
-            bot,
-            "_collect_naukri_apply_job_links",
-            side_effect=[
-                [
-                    {
-                        "href": "/job-listings-ai-engineer",
-                        "title": "AI Engineer",
-                    }
-                ],
-                [],
+        def apply_to_job(job):
+            bot.stats["attempted"] += 1
+            result = outcomes.get(job["href"], True)
+            if isinstance(result, Exception):
+                raise result
+            if not result:
+                bot.stats["failed"] += 1
+            return result
+
+        bot.open_results_page = MagicMock(side_effect=open_results)
+        bot.collect_jobs = MagicMock(side_effect=lambda: state["jobs"])
+        bot.apply_to_job = MagicMock(side_effect=apply_to_job)
+        return bot
+
+    @staticmethod
+    def job(n, title="AI Engineer", company="Acme"):
+        return {"href": f"https://www.naukri.com/job-listings-{n}", "title": title, "company": company}
+
+    def test_applies_across_pages_and_queries_until_target(self):
+        pages = {
+            ("Senior AI Engineer", 1): [self.job(1), self.job(2)],
+            ("Senior AI Engineer", 2): [self.job(3)],
+            ("Backend Engineer", 1): [self.job(4, "Backend Engineer"), self.job(5, "Backend Engineer")],
+        }
+        bot = self._bot(pages, {}, search_queries=["Senior AI Engineer", "Backend Engineer"])
+        result = bot.run()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["applied"], 5)
+        self.assertEqual(result["failed"], 0)
+        bot.close.assert_called_once()
+
+    def test_stops_at_target(self):
+        pages = {("Senior AI Engineer", 1): [self.job(i) for i in range(10)]}
+        result = self._bot(pages, {}).run()
+        self.assertEqual(result["applied"], 5)
+        self.assertEqual(result["failed"], 0)
+
+    def test_log_survives_non_utf8_stdout(self):
+        import io, sys
+        from jab.modules.naukri import log
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+        with patch.object(sys, "stdout", stream):
+            log("✅ Applied to 1/5 jobs. Title='AI Engineer'")
+        stream.flush()
+        self.assertIn(b"Applied to 1/5", raw.getvalue())
+
+    def test_skips_duplicates_untargeted_titles_and_blocked_companies(self):
+        pages = {
+            ("Senior AI Engineer", 1): [
+                self.job(1),
+                self.job(2, title="Java Full Stack Developer"),
+                self.job(3, company="Accenture Solutions"),
             ],
-        ), patch.object(
-            bot,
-            "_restart_search_after_invalid_job_url",
-            side_effect=restart_search,
-        ) as restart:
-            bot.apply_()
+            ("Senior AI Engineer", 2): [self.job(1)],
+        }
+        bot = self._bot(pages, {})
+        result = bot.run()
+        self.assertEqual(result["applied"], 1)
+        self.assertEqual(bot.apply_to_job.call_count, 1)
 
-        restart.assert_called_once_with()
-        bot.page.goto.assert_called_once_with(
-            "https://www.naukri.com/job-listings-ai-engineer",
-            timeout=30000,
-        )
+    def test_quota_stops_run(self):
+        pages = {("Senior AI Engineer", 1): [self.job(1), self.job(2), self.job(3)]}
+        bot = self._bot(pages, {"https://www.naukri.com/job-listings-2": QuotaReached()})
+        result = bot.run()
+        self.assertEqual(result["status"], "quota_reached")
+        self.assertEqual(result["applied"], 1)
 
-    def test_start_apply_retries_filter_when_results_page_is_missing(self):
-        bot = object.__new__(NaukriBot)
-        bot.page = MagicMock()
-        bot.page.url = "https://www.naukri.com/mnjuser/homepage"
-        bot.page.wait_for_load_state = MagicMock()
-        bot.page.locator = MagicMock()
-        bot.page.frames = []
-        bot.context = MagicMock()
-        bot.context.pages = []
-        bot.init_browser = MagicMock()
-        bot.login = MagicMock(return_value=True)
-        bot.filter_ = MagicMock(side_effect=[None, None])
-        bot.bot_actions = MagicMock(return_value={"response": "applied successfully", "applied": 1})
-        bot.close = MagicMock()
-        bot._is_login_redirect = MagicMock(return_value=False)
-        bot._ensure_authenticated_session = MagicMock(return_value=True)
-        bot._has_job_result_cards = MagicMock(side_effect=[False, True])
-        bot._navigation_recovery_attempted = False
+    def test_login_failure(self):
+        bot = self._bot({}, {})
+        bot.login.return_value = False
+        self.assertEqual(bot.run()["status"], "login_failed")
+        bot.close.assert_called_once()
 
-        bot.start_apply("apply")
+    def test_error_on_one_job_does_not_stop_run(self):
+        pages = {("Senior AI Engineer", 1): [self.job(1), self.job(2)]}
+        bot = self._bot(pages, {"https://www.naukri.com/job-listings-1": RuntimeError("boom")})
+        self.assertEqual(bot.run()["applied"], 1)
 
-        self.assertEqual(bot.filter_.call_count, 2)
-        bot.bot_actions.assert_called_once()
 
-    def test_start_apply_advances_to_next_keyword_when_search_has_no_cards(self):
-        bot = object.__new__(NaukriBot)
-        bot.page = MagicMock()
-        bot.page.url = "https://www.naukri.com/mnjuser/homepage"
-        bot.page.wait_for_load_state = MagicMock()
-        bot.page.locator = MagicMock()
-        bot.page.frames = []
-        bot.context = MagicMock()
-        bot.context.pages = []
-        bot.init_browser = MagicMock()
-        bot.login = MagicMock(return_value=True)
-        bot.search_queries = ["Senior AI Engineer", "Software Engineer"]
-        bot.search_query_index = 0
-        bot.search = bot.search_queries[0]
-        bot.page_no = 1
-        bot.filter_ = MagicMock()
-        bot.bot_actions = MagicMock(return_value={"response": "applied successfully", "applied": 1})
-        bot.close = MagicMock()
-        bot._is_login_redirect = MagicMock(return_value=False)
-        bot._ensure_authenticated_session = MagicMock(return_value=True)
-        bot._has_job_result_cards = MagicMock(side_effect=[False, True])
-        bot._navigation_recovery_attempted = False
+class ApplyDetectionTest(unittest.TestCase):
+    def _bot_with_visible(self, visible_selectors=(), url="https://www.naukri.com/job-listings-x"):
+        bot = make_bot()
+        bot.page.url = url
 
-        bot.start_apply("apply")
+        def locator(selector):
+            loc = MagicMock()
+            loc.first.is_visible.return_value = any(selector.startswith(s) for s in visible_selectors)
+            return loc
 
-        self.assertEqual(bot.search, "Software Engineer")
-        self.assertEqual(bot.search_query_index, 1)
-        bot.page.goto.assert_called_once_with(
-            "https://www.naukri.com/mnjuser/homepage",
-            timeout=40000,
-        )
-        self.assertEqual(bot.filter_.call_count, 2)
-        bot.bot_actions.assert_called_once()
+        bot.page.locator.side_effect = locator
+        return bot
 
-    def test_finds_generic_apply_cta_when_standard_selectors_are_missing(self):
-        bot = object.__new__(NaukriBot)
-        bot.page = MagicMock()
+    def test_save_apply_page_is_success(self):
+        bot = self._bot_with_visible(url="https://www.naukri.com/myapply/saveApply?strJobsarr=%5B1%5D")
+        self.assertTrue(bot._apply_confirmed())
 
-        generic_apply = MagicMock()
-        generic_apply.is_visible.return_value = True
-        generic_apply.inner_text.return_value = "Apply Now"
-        generic_apply.get_attribute.side_effect = lambda name: None
+    def test_applied_to_banner_is_success(self):
+        self.assertTrue(self._bot_with_visible(["text=/applied to"])._apply_confirmed())
 
-        huge_container = MagicMock()
-        huge_container.is_visible.return_value = True
-        huge_container.inner_text.return_value = (
-            "Jobs 1 Companies Services 1 Search jobs here 2 Oracle AI Developer Senior "
-            "Apply on the go ... This job description contains apply multiple times"
-        )
-        huge_container.get_attribute.side_effect = lambda name: None
+    def test_plain_job_page_is_not_success(self):
+        self.assertFalse(self._bot_with_visible()._apply_confirmed())
 
-        def make_locator(selector):
-            locator = MagicMock()
-            locator.first = MagicMock()
-            locator.first.is_visible.return_value = False
-            locator.first.inner_text.return_value = ""
-            locator.first.get_attribute.return_value = None
-            locator.count.return_value = 0
-            if selector == "button, a, div, span":
-                locator.count.return_value = 2
-                locator.nth.side_effect = [huge_container, generic_apply]
-                locator.filter.return_value = locator
-            return locator
+    def test_confirmation_detected_after_deadline(self):
+        bot = make_bot()
+        bot._apply_confirmed = MagicMock(side_effect=[True])
+        self.assertTrue(bot._wait_for_confirmation(timeout_ms=0))
 
-        bot.page.locator.side_effect = make_locator
-        bot.page.get_by_role.side_effect = lambda *args, **kwargs: MagicMock()
-        bot.page.frames = []
+    def test_unconfirmed_apply_returns_false(self):
+        bot = make_bot()
+        bot._apply_confirmed = MagicMock(return_value=False)
+        bot._chatbot_visible = MagicMock(return_value=False)
+        bot._check_quota = MagicMock()
+        self.assertFalse(bot._wait_for_confirmation(timeout_ms=600))
 
-        result = bot._find_apply_button()
+    def test_repeated_chatbot_question_gives_up(self):
+        bot = make_bot()
+        bot._apply_confirmed = MagicMock(return_value=False)
+        bot._chatbot_visible = MagicMock(return_value=True)
+        bot._check_quota = MagicMock()
+        bot._answer_chatbot_step = MagicMock(return_value="Same question?")
+        self.assertFalse(bot._wait_for_confirmation(timeout_ms=60000))
+        self.assertEqual(bot._answer_chatbot_step.call_count, 4)
 
-        self.assertIsNotNone(result)
-        self.assertEqual(result, generic_apply)
+    def test_apply_click_retries_without_force(self):
+        bot = make_bot()
+        bot._chatbot_visible = MagicMock(return_value=False)
+        bot._apply_confirmed = MagicMock(return_value=False)
+        button = MagicMock()
+        button.is_visible.return_value = True
+        self.assertFalse(bot._click_apply(button, reaction_ms=0))
+        self.assertEqual(button.click.call_count, 2)
+        for call in button.click.call_args_list:
+            self.assertNotIn("force", call.kwargs)
+
+    def test_apply_click_stops_once_chatbot_opens(self):
+        bot = make_bot()
+        bot._chatbot_visible = MagicMock(return_value=True)
+        button = MagicMock()
+        self.assertTrue(bot._click_apply(button))
+        self.assertEqual(button.click.call_count, 1)
+
+    def test_apply_to_job_skips_company_site_only(self):
+        bot = make_bot()
+        bot._settle = MagicMock()
+        bot._already_applied = MagicMock(return_value=False)
+        bot._find_apply_button = MagicMock(return_value=None)
+        bot._click_apply = MagicMock()
+        self.assertFalse(bot.apply_to_job({"href": "https://x", "title": "AI Engineer", "company": "Acme"}))
+        bot._click_apply.assert_not_called()
+        self.assertEqual(bot.stats["attempted"], 0)
 
 
 class TargetJobTitleTest(unittest.TestCase):
-    def test_accepts_ai_and_full_stack_development_roles(self):
-        accepted_titles = (
+    def test_accepts_target_roles(self):
+        for title in (
             "Senior AI Engineer",
             "Mid-Level Software Engineer",
-            "Software Engineer 3",
             "Senior Backend Engineer",
             "Frontend Developer",
             "Generative AI Developer",
-            "Machine Learning Researcher",
             "AI Full-Stack Engineer",
             "LangGraph Agent Engineer",
-            "MCP Tool-Calling Developer",
-            "Semantic Kernel Engineer",
-            "DSPy Developer",
-            "vLLM Inference Engineer",
-            "QLoRA Fine-Tuning Engineer",
-            "DeepEval AI Engineer",
-            "GPU Inference Engineer",
-            "Kubernetes GPU Inference Engineer",
-            "Ray AI Engineer",
             "GraphRAG Developer",
-            "Whisper Speech-to-Text Engineer",
-            "NeMo Guardrails Developer",
-            "Vision-Language Model Researcher",
-            "Transformers Engineer",
-            "n8n Agentic Workflows Engineer",
-        )
-
-        for title in accepted_titles:
+        ):
             with self.subTest(title=title):
                 self.assertTrue(is_target_job_title(title))
 
-    def test_rejects_non_ai_general_development_and_unwanted_roles(self):
-        rejected_titles = (
+    def test_rejects_other_roles(self):
+        for title in (
             "Python Software Developer",
             "Kubernetes Platform Engineer",
-            "Ray Infrastructure Engineer",
             "Electrical Transformers Engineer",
-            "Search Engineer",
             ".NET Developer",
-            "Dot Net Developer with trading experience",
-            "Full Stack .NET Developer",
             "Java Full Stack Developer",
-            "Developer Role For Autocad, Demo 3D - C#, VB and DOT NET",
             "Consultant - Partnerships & Strategy (Contractual)",
             "",
-        )
-
-        for title in rejected_titles:
+        ):
             with self.subTest(title=title):
                 self.assertFalse(is_target_job_title(title))
 

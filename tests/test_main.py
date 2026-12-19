@@ -1,92 +1,87 @@
-import sys
+import random
 import unittest
-from argparse import Namespace
 from unittest.mock import patch
 
 import jab.__main__ as main_module
 
 
-class VerifyLoginCLIBehaviorTest(unittest.TestCase):
-    def test_verify_login_runs_without_apply_flag(self):
-        calls = {}
+class SearchPlanTest(unittest.TestCase):
+    def test_plans_vary_and_stay_within_pool(self):
+        modes, sizes = set(), set()
+        for seed in range(200):
+            mode, queries = main_module.plan_search_queries(random.Random(seed))
+            modes.add(mode)
+            sizes.add(len(queries))
+            self.assertTrue(queries)
+            self.assertEqual(len(queries), len(set(queries)))
+            self.assertTrue(set(queries) <= set(main_module.SEARCH_POOL))
+            if mode == "ai":
+                self.assertTrue(all("AI" in q for q in queries))
+        self.assertEqual(modes, {"focused", "ai", "mixed", "all"})
+        self.assertIn(1, sizes)
+        self.assertIn(len(main_module.SEARCH_POOL), sizes)
+
+    def test_explicit_search_overrides_plan(self):
+        args = main_module.build_parser().parse_args(
+            ["--email", "u@example.com", "--password", "x", "--fresh-login", "--search", "AI Engineer, Backend Engineer"]
+        )
+        with patch.object(main_module, "get_env", side_effect=lambda name, default=None: default):
+            config = main_module.resolve_config(args)
+        self.assertEqual(config["search_mode"], "explicit")
+        self.assertEqual(config["search_queries"], ["AI Engineer", "Backend Engineer"])
+        self.assertEqual(config["experience"], 3)
+        self.assertEqual(config["job_age"], 7)
+
+
+class ExitCodeTest(unittest.TestCase):
+    def base(self, **kw):
+        result = {"status": "ok", "applied": 0, "attempted": 0, "failed": 0, "result_pages": 2}
+        result.update(kw)
+        return result
+
+    def test_success_when_applied(self):
+        self.assertEqual(main_module.exit_code_for(self.base(applied=3, attempted=4, failed=1)), 0)
+
+    def test_success_when_nothing_new(self):
+        self.assertEqual(main_module.exit_code_for(self.base()), 0)
+
+    def test_success_when_quota_reached(self):
+        self.assertEqual(main_module.exit_code_for(self.base(status="quota_reached")), 0)
+
+    def test_failure_on_login(self):
+        self.assertEqual(main_module.exit_code_for(self.base(status="login_failed")), 1)
+
+    def test_failure_when_search_broken(self):
+        self.assertEqual(main_module.exit_code_for(self.base(result_pages=0)), 1)
+
+    def test_failure_when_every_apply_unconfirmed(self):
+        self.assertEqual(main_module.exit_code_for(self.base(attempted=4, failed=4)), 1)
+
+
+class VerifyLoginTest(unittest.TestCase):
+    def test_verify_login(self):
+        calls = []
 
         class DummyBot:
-            def __init__(self, *args, **kwargs):
-                calls["init"] = True
+            def __init__(self, *a, **k):
+                pass
 
             def init_browser(self):
-                calls["init_browser"] = True
+                calls.append("init")
 
             def login(self):
-                calls["login"] = True
+                calls.append("login")
                 return True
 
             def close(self):
-                calls["close"] = True
+                calls.append("close")
 
-        with patch.object(main_module, "NaukriBot", DummyBot):
-            with patch.object(sys, "argv", ["jab", "--email", "user@example.com", "--verify-login"]):
-                with self.assertRaises(SystemExit) as exc:
-                    main_module.main()
-
-        self.assertEqual(exc.exception.code, 0)
-        self.assertTrue(calls.get("init_browser"))
-        self.assertTrue(calls.get("login"))
-        self.assertTrue(calls.get("close"))
-
-    def test_default_search_and_experience_are_focused(self):
-        args = Namespace(
-            password="test-password",
-            storage_state=None,
-            fresh_login=True,
-            save_storage_state=None,
-            email="user@example.com",
-            number=None,
-            search=None,
-            experience=None,
-            location=None,
-            job_age=None,
-            headless=False,
-            otp=None,
-        )
-
-        with patch.object(main_module, "get_env", side_effect=lambda name, default=None: default):
-            config = main_module.resolve_config(args)
-
-        self.assertEqual(config["experience"], 3)
-        self.assertEqual(config["search"], main_module.DEFAULT_SEARCH)
-        self.assertNotIn("LangGraph", config["search"])
-
-    def test_apply_cli_fails_when_no_jobs_were_applied(self):
-        class DummyBot:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            def start_apply(self, tab):
-                return {"response": "applied successfully", "applied": 0}
-
-        config = {
-            "email": "user@example.com",
-            "password": None,
-            "username": "user@example.com",
-            "number": 10,
-            "headless": False,
-            "otp": None,
-            "storage_state_path": ".auth/storage_state.json",
-            "save_storage_state_path": ".auth/storage_state.json",
-            "search": main_module.DEFAULT_SEARCH,
-            "experience": 3,
-            "location": "",
-            "job_age": 7,
-        }
-
-        with patch.object(main_module, "NaukriBot", DummyBot):
-            with patch.object(main_module, "resolve_config", return_value=config):
-                with patch.object(sys, "argv", ["jab", "--email", "user@example.com", "--apply"]):
-                    with self.assertRaises(SystemExit) as exc:
-                        main_module.main()
-
-        self.assertEqual(exc.exception.code, 1)
+        with patch.object(main_module, "NaukriBot", DummyBot), patch.object(
+            main_module, "get_env", side_effect=lambda name, default=None: default
+        ):
+            code = main_module.main(["--email", "u@example.com", "--password", "x", "--fresh-login", "--verify-login"])
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["init", "login", "close"])
 
 
 if __name__ == "__main__":

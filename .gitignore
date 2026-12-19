@@ -61,3 +61,7 @@ logs/
 
 # Browser storage state
 .auth/
+
+# Debug screenshots written by the bot
+apply_failed_*.png
+login_*.png
