@@ -46,6 +46,8 @@ class ScreeningAnswerer:
             (r"full name|your name", get("Full name")),
             (r"e-?mail", get("Email")),
             (r"mobile|phone|contact number", get("Mobile")),
+            # Yes/no phrasing ("Do you have experience in X?") is a yes, not a number.
+            (r"^\s*(do|does|have|has|are|is|can|will|would|did)\b(?!.*\bhow (many|much|long)\b)", "Yes"),
             (r"experience|years|yrs", self.experience_years),
             (r"worked (at|for|with) (our|this)|previously employed|ex-?employee", "No"),
         ]

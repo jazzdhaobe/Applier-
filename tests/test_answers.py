@@ -30,6 +30,9 @@ class AnswerTest(unittest.TestCase):
             "What is your current location?": "Pune",
             "What is your mobile number?": "+91 9000000000",
             "Do you have a valid passport?": "Yes",
+            "Do you have experience in Full Stack Development?": "Yes",
+            "Experience with React.js?": "3",
+            "Are you currently residing in Gurugram or willing to relocate?": "Yes",
         }
         for question, expected in cases.items():
             with self.subTest(question=question):
